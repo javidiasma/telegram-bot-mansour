@@ -7,6 +7,7 @@ Collections:
   locks/{key}      {expires, expire_at}       stops double posts and Telegram's repeated deliveries
 """
 import json
+import os
 import time
 from datetime import datetime, timezone
 
@@ -21,7 +22,16 @@ SONG_FIELDS = ("id", "file_id", "kind", "title", "performer")
 class FirestoreStorage(JobsMixin):
     def __init__(self, default_times: dict[str, str], project: str | None = None, database: str | None = None):
         self._defaults = job_defaults(default_times)
-        self.db = firestore.Client(project=project or None, database=database or "(default)")
+        # Outside Google Cloud (e.g. Render) there is no built-in login: FIRESTORE_CREDENTIALS_JSON holds the
+        # service-account key (the whole JSON file as text).
+        raw = os.getenv("FIRESTORE_CREDENTIALS_JSON", "").strip()
+        creds = None
+        if raw:
+            from google.oauth2 import service_account
+            info = json.loads(raw)
+            creds = service_account.Credentials.from_service_account_info(info)
+            project = project or info.get("project_id")
+        self.db = firestore.Client(project=project or None, credentials=creds, database=database or "(default)")
         self._settings = self.db.collection("settings")
         self._songs = self.db.collection("songs")
         self._locks = self.db.collection("locks")
