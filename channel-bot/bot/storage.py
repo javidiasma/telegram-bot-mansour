@@ -2,25 +2,51 @@
 import json
 import sqlite3
 import threading
+import time
 from pathlib import Path
 
 JOB_NAMES = ("dollar", "flights", "songs")
 
 
-class Storage:
+def job_defaults(default_times: dict[str, str]) -> dict[str, dict]:
+    return {
+        name: {
+            "time": default_times[name],
+            "enabled": True,
+            # songs keep old posts by default; dollar & flights replace the previous post
+            "delete_prev": name != "songs",
+            "last_msg_id": None,
+            "last_sent_at": None,
+        }
+        for name in JOB_NAMES
+    }
+
+
+class JobsMixin:
+    """Job settings on top of get/set; shared by the SQLite and Firestore stores."""
+    _defaults: dict
+
+    def job(self, name: str) -> dict:
+        return {**self._defaults[name], **(self.get(f"job:{name}", {}) or {})}
+
+    def update_job(self, name: str, **changes) -> dict:
+        data = self.job(name)
+        data.update(changes)
+        self.set(f"job:{name}", data)
+        return data
+
+    # per-user menu state (what the admin is typing next, the AI poster in progress)
+    def get_user_data(self, user_id: int) -> dict:
+        return self.get(f"user:{user_id}", {}) or {}
+
+    def set_user_data(self, user_id: int, data: dict) -> None:
+        self.set(f"user:{user_id}", data)
+
+
+class Storage(JobsMixin):
     def __init__(self, path: Path, default_times: dict[str, str]):
         self._lock = threading.Lock()
-        self._defaults = {
-            name: {
-                "time": default_times[name],
-                "enabled": True,
-                # songs keep old posts by default; dollar & flights replace the previous post
-                "delete_prev": name != "songs",
-                "last_msg_id": None,
-                "last_sent_at": None,
-            }
-            for name in JOB_NAMES
-        }
+        self._defaults = job_defaults(default_times)
         self.conn = sqlite3.connect(path, check_same_thread=False)
         with self._lock, self.conn:
             self.conn.execute("CREATE TABLE IF NOT EXISTS settings (key TEXT PRIMARY KEY, value TEXT NOT NULL)")
@@ -35,6 +61,7 @@ class Storage:
                     sent_count INTEGER NOT NULL DEFAULT 0,
                     added_at TEXT DEFAULT CURRENT_TIMESTAMP)"""
             )
+            self.conn.execute("CREATE TABLE IF NOT EXISTS locks (key TEXT PRIMARY KEY, expires REAL NOT NULL)")
 
     # ---- key/value -------------------------------------------------------
     def get(self, key: str, default=None):
@@ -50,15 +77,20 @@ class Storage:
                 (key, json.dumps(value, ensure_ascii=False)),
             )
 
-    # ---- jobs --------------------------------------------------------------
-    def job(self, name: str) -> dict:
-        return {**self._defaults[name], **self.get(f"job:{name}", {})}
+    # ---- locks ---------------------------------------------------------------
+    def claim(self, key: str, ttl: float) -> bool:
+        """Takes the lock `key` for `ttl` seconds. False if someone else holds it."""
+        now = time.time()
+        with self._lock, self.conn:
+            row = self.conn.execute("SELECT expires FROM locks WHERE key=?", (key,)).fetchone()
+            if row and row[0] > now:
+                return False
+            self.conn.execute("INSERT OR REPLACE INTO locks(key, expires) VALUES(?, ?)", (key, now + ttl))
+        return True
 
-    def update_job(self, name: str, **changes) -> dict:
-        data = self.job(name)
-        data.update(changes)
-        self.set(f"job:{name}", data)
-        return data
+    def release(self, key: str) -> None:
+        with self._lock, self.conn:
+            self.conn.execute("DELETE FROM locks WHERE key=?", (key,))
 
     # ---- songs -------------------------------------------------------------
     def add_song(self, file_id: str, file_unique_id: str, kind: str, title: str, performer: str) -> bool:

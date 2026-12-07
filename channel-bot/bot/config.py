@@ -93,8 +93,25 @@ CHANNEL_LINK = os.getenv("CHANNEL_LINK", "")
 USER_FLIGHTS_CACHE_MIN = int(os.getenv("USER_FLIGHTS_CACHE_MIN", "10"))
 
 
-def validate() -> None:
+# ---- serverless (Google Cloud Run) – see DEPLOY_CLOUD_RUN.md
+# where settings and songs live: "sqlite" (a file in DATA_DIR, for Railway/local) or "firestore" (Cloud Run)
+STORAGE = os.getenv("STORAGE", "sqlite").lower()
+FIRESTORE_PROJECT = os.getenv("FIRESTORE_PROJECT", "")      # empty = the project the service runs in
+FIRESTORE_DATABASE = os.getenv("FIRESTORE_DATABASE", "")    # empty = "(default)"
+# the service's public address, e.g. https://mansour-bot-123456.europe-west1.run.app (Telegram sends updates
+# to WEBHOOK_URL/telegram); the bot registers it with Telegram itself on start-up
+WEBHOOK_URL = os.getenv("WEBHOOK_URL", "").rstrip("/")
+# random string (letters, digits, _ and -) that Telegram and Cloud Scheduler must send, so nobody else can
+# call the bot's address
+WEBHOOK_SECRET = os.getenv("WEBHOOK_SECRET", "")
+
+
+def validate(webhook: bool = False) -> None:
     missing = [n for n, v in (("BOT_TOKEN", BOT_TOKEN), ("ADMIN_IDS", ADMIN_IDS), ("CHANNEL_ID", CHANNEL_ID)) if not v]
+    if webhook and not WEBHOOK_SECRET:
+        missing.append("WEBHOOK_SECRET")
     if missing:
         raise SystemExit(f"Missing environment variables: {', '.join(missing)}")
+    if webhook and not all(c.isalnum() or c in "_-" for c in WEBHOOK_SECRET):
+        raise SystemExit("WEBHOOK_SECRET may only contain letters, digits, _ and -")
     DATA_DIR.mkdir(parents=True, exist_ok=True)
