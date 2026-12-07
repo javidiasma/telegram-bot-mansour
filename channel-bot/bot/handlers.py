@@ -444,6 +444,10 @@ async def make_and_preview(chat_id: int, context: ContextTypes.DEFAULT_TYPE, cha
     await app.bot.send_chat_action(chat_id, ChatAction.UPLOAD_PHOTO)
     try:
         raw = None
+        if change and not ai.get("image") and ai.get("file_id"):
+            # serverless: the poster bytes aren't kept between requests, so fetch the preview back from Telegram
+            tg_file = await app.bot.get_file(ai["file_id"])
+            ai["image"] = bytes(await tg_file.download_as_bytearray())
         if change and ai.get("image"):
             try:
                 raw = await imagegen.edit_image(http, ai["image"], change, cfg.IMAGE_API_BASE_URL, cfg.IMAGE_API_KEY,

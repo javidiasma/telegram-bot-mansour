@@ -11,6 +11,7 @@ from .persian import fmt_num, jalali_date, to_fa
 from . import textrender
 from .flights_image import render_flights, status_fa
 from .sources import fr24, ikac, navasan
+from .storage import JOB_NAMES
 
 log = logging.getLogger(__name__)
 JOB_PREFIX = "daily:"
@@ -192,6 +193,8 @@ def parse_hhmm(value: str) -> tuple[int, int]:
 
 
 def schedule_job(app: Application, name: str) -> None:
+    if app.job_queue is None:          # serverless: Cloud Scheduler calls /tick, which runs run_due()
+        return
     for j in app.job_queue.get_jobs_by_name(JOB_PREFIX + name):
         j.schedule_removal()
     job = app.bot_data["store"].job(name)
@@ -203,14 +206,67 @@ def schedule_job(app: Application, name: str) -> None:
 
 
 def schedule_all(app: Application) -> None:
-    for name in ("dollar", "flights", "songs"):
+    for name in JOB_NAMES:
         schedule_job(app, name)
 
 
 def next_run(app: Application, name: str) -> str:
-    jobs = app.job_queue.get_jobs_by_name(JOB_PREFIX + name)
-    if not jobs or not jobs[0].next_t:
+    job = app.bot_data["store"].job(name)
+    if not job["enabled"]:
         return "—"
-    t = jobs[0].next_t.astimezone(cfg.TZ)
-    day = "امروز" if t.date() == datetime.now(cfg.TZ).date() else "فردا"
+    now = datetime.now(cfg.TZ)
+    h, m = parse_hhmm(job["time"])
+    t = now.replace(hour=h, minute=m, second=0, microsecond=0)
+    if t <= now:
+        t += timedelta(days=1)
+    day = "امروز" if t.date() == now.date() else "فردا"
     return f"{day} ساعت {to_fa(t.strftime('%H:%M'))}"
+
+
+# ------------------------------------------------------------------ serverless scheduling
+# Cloud Scheduler calls /tick every few minutes; each call posts the jobs whose time has come.
+CATCH_UP = timedelta(minutes=60)   # a job is still posted if the tick comes up to this late (or for its retry)
+MAX_TRIES = 2                      # first try + one retry on the next tick
+
+
+async def run_due(app: Application) -> list[str]:
+    store = app.bot_data["store"]
+    now = datetime.now(cfg.TZ)
+    done = []
+    for name in JOB_NAMES:
+        job = store.job(name)
+        if not job["enabled"]:
+            continue
+        h, m = parse_hhmm(job["time"])
+        due = now.replace(hour=h, minute=m, second=0, microsecond=0)
+        if not due <= now <= due + CATCH_UP:
+            continue
+        run_key = f"{now.date().isoformat()} {job['time']}"   # one run per day and chosen time
+        if job.get("auto_key") == run_key and (job.get("auto_ok") or job.get("auto_tries", 0) >= MAX_TRIES):
+            continue
+        lock = f"run-{name}"
+        if not store.claim(lock, 15 * 60):                    # another tick is posting this job right now
+            continue
+        try:
+            job = store.job(name)
+            tries = job.get("auto_tries", 0) if job.get("auto_key") == run_key else 0
+            if job.get("auto_key") == run_key and (job.get("auto_ok") or tries >= MAX_TRIES):
+                continue
+            store.update_job(name, auto_key=run_key, auto_tries=tries + 1, auto_ok=False)
+            try:
+                summary = await post_job(app, name)
+            except Exception as e:  # noqa: BLE001 – report every failure to the admins
+                log.exception("Job %s failed", name)
+                if tries + 1 < MAX_TRIES:
+                    await notify_admins(app, f"⚠️ ارسال «{JOB_FA[name]}» انجام نشد: {e}\n"
+                                             "چند دقیقه دیگر دوباره تلاش می‌کنم.")
+                else:
+                    await notify_admins(app, f"❌ ارسال «{JOB_FA[name]}» دوباره انجام نشد: {e}")
+                done.append(f"{name}: failed")
+                continue
+            store.update_job(name, auto_ok=True)
+            log.info(summary)
+            done.append(f"{name}: sent")
+        finally:
+            store.release(lock)
+    return done

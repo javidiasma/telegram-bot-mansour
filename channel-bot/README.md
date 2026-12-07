@@ -14,6 +14,8 @@ Times are Tehran time. If a scheduled post fails, the bot retries after 5 minute
 
 ---
 
+> **No server?** See [DEPLOY_CLOUD_RUN.md](DEPLOY_CLOUD_RUN.md) to run this on Google Cloud Run (serverless, webhook + Firestore).
+
 ## 1. Telegram setup
 
 1. In Telegram open **@BotFather** → `/newbot` → copy the **token**.
